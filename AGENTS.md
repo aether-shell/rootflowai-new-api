@@ -6,6 +6,13 @@ DO NOT send optional commentary
 
 This is an AI API gateway/proxy built with Go. It aggregates 40+ upstream AI providers (OpenAI, Claude, Gemini, Azure, AWS Bedrock, etc.) behind a unified API, with user management, billing, rate limiting, and an admin dashboard.
 
+## RootFlowAI GPT 上游关联（2026-09-20 用户确认）
+
+- 当前 RootFlowAI 的 GPT 上游渠道全部在 Pro 后台 `https://pro.tknhub.cc/` 管理。调用链为：客户端 → RootFlowAI new-api 渠道 → Pro API Key / 分组 → 模型服务。
+- 排查时先查本项目渠道和请求日志，再用 `upstream_request_id`（渠道请求 ID）关联 Pro 的 `request_id`，核对对应 API Key、分组及错误；两边的分组名称和 ID 不等同。
+- Pro 项目位置：`/Users/ryan/WorkSpace/SubRide`；规范仓库：`/Users/ryan/WorkSpace/SubRide/RootFlowTokenRouter-v0.1.274`。需要检查上游实现或配置时，读取该项目的 `AGENTS.md` 后再操作；当前任务项目仍是 RootFlowAI new-api。
+- Pro 与 `tr.tknhub.cc` 是独立系统；未获针对 TR 的明确授权，不操作 TR。此关联记录不构成修改上游生产配置的授权。
+
 ## Tech Stack
 
 - **Backend**: Go 1.26 for the root module and `tokenkit/`, Go 1.25.1 for `relaykit/` (see each module’s `go.mod`), Gin web framework, GORM v2 ORM
