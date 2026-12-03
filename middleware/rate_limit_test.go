@@ -135,6 +135,48 @@ func TestTokenKeyRateLimitExemptsOnlyAuthenticatedPortalProof(t *testing.T) {
 	assert.Equal(t, http.StatusTooManyRequests, post("/api/token/batch/keys", authenticated, proof("/api/token/batch/keys", 42, now)))
 }
 
+func TestTokenReadPollingDoesNotBlockLoginOrRefresh(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	for _, backend := range []string{"redis", "memory"} {
+		t.Run(backend, func(t *testing.T) {
+			previousEnabled, previousLimit, previousDuration := common.CriticalRateLimitEnable, common.CriticalRateLimitNum, common.CriticalRateLimitDuration
+			common.CriticalRateLimitEnable, common.CriticalRateLimitNum, common.CriticalRateLimitDuration = true, 2, 60
+			t.Cleanup(func() {
+				common.CriticalRateLimitEnable, common.CriticalRateLimitNum, common.CriticalRateLimitDuration = previousEnabled, previousLimit, previousDuration
+			})
+			if backend == "redis" {
+				useRateLimitMiniRedis(t)
+			} else {
+				previousRedisEnabled := common.RedisEnabled
+				common.RedisEnabled = false
+				t.Cleanup(func() { common.RedisEnabled = previousRedisEnabled })
+			}
+			router := gin.New()
+			require.NoError(t, router.SetTrustedProxies(nil))
+			ok := func(c *gin.Context) { c.Status(http.StatusNoContent) }
+			router.GET("/api/usage/token/", TokenReadRateLimit(), ok)
+			router.GET("/api/log/token", TokenReadRateLimit(), ok)
+			router.POST("/api/user/login", CriticalRateLimit(), ok)
+			router.POST("/api/user/auth/refresh", CriticalRateLimit(), ok)
+			request := func(method, path, peer string) int {
+				r := httptest.NewRequest(method, path, nil)
+				r.RemoteAddr = peer
+				response := httptest.NewRecorder()
+				router.ServeHTTP(response, r)
+				return response.Code
+			}
+			const peer = "192.0.2.211:23456"
+			assert.Equal(t, http.StatusNoContent, request(http.MethodGet, "/api/usage/token/", peer))
+			assert.Equal(t, http.StatusNoContent, request(http.MethodGet, "/api/log/token", peer))
+			assert.Equal(t, http.StatusTooManyRequests, request(http.MethodGet, "/api/usage/token/", peer))
+			assert.Equal(t, http.StatusNoContent, request(http.MethodPost, "/api/user/login", peer))
+			assert.Equal(t, http.StatusNoContent, request(http.MethodPost, "/api/user/auth/refresh", peer))
+			assert.Equal(t, http.StatusTooManyRequests, request(http.MethodPost, "/api/user/login", peer))
+			assert.Equal(t, http.StatusNoContent, request(http.MethodPost, "/api/user/login", "192.0.2.212:23456"))
+		})
+	}
+}
+
 func TestRedisUserRateLimiterUsesSharedFixedWindow(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	redisServer, _ := useRateLimitMiniRedis(t)
