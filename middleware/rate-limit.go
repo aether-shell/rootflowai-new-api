@@ -200,6 +200,16 @@ func CriticalRateLimit() func(c *gin.Context) {
 	return defNext
 }
 
+// TokenReadRateLimit keeps read-only token polling from consuming the budget
+// used by login, session refresh, and other security-sensitive operations.
+// Retain the configured threshold and window; only the counter is separate.
+func TokenReadRateLimit() gin.HandlerFunc {
+	if common.CriticalRateLimitEnable {
+		return rateLimitFactory(common.CriticalRateLimitNum, common.CriticalRateLimitDuration, "TR")
+	}
+	return defNext
+}
+
 func TokenKeyCriticalRateLimit() gin.HandlerFunc {
 	critical := CriticalRateLimit()
 	secret, err := hex.DecodeString(os.Getenv("PORTAL_KEY_RATE_LIMIT_SECRET"))
