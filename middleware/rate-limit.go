@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/netip"
 	"os"
 	"strconv"
 	"strings"
@@ -198,6 +199,38 @@ func CriticalRateLimit() func(c *gin.Context) {
 		return rateLimitFactory(common.CriticalRateLimitNum, common.CriticalRateLimitDuration, "CT")
 	}
 	return defNext
+}
+
+// PasswordLoginRateLimit gives configured shared exits a separate password
+// login budget. All other clients keep sharing the critical operations budget.
+func PasswordLoginRateLimit() gin.HandlerFunc {
+	critical := CriticalRateLimit()
+	raw := os.Getenv("LOGIN_RATE_LIMIT_OVERRIDES")
+	if !common.CriticalRateLimitEnable || raw == "" {
+		return critical
+	}
+
+	var limits map[string]int
+	if err := common.UnmarshalJsonStr(raw, &limits); err != nil {
+		common.SysError("Invalid LOGIN_RATE_LIMIT_OVERRIDES, using critical limits")
+		return critical
+	}
+	handlers := make(map[string]gin.HandlerFunc, len(limits))
+	for ip, limit := range limits {
+		addr, err := netip.ParseAddr(ip)
+		if err != nil || addr.Zone() != "" || addr.String() != ip || limit <= 0 {
+			common.SysError("Expected exact IPs and positive limits in LOGIN_RATE_LIMIT_OVERRIDES, using critical limits")
+			return critical
+		}
+		handlers[ip] = rateLimitFactory(limit, common.CriticalRateLimitDuration, "LOGIN")
+	}
+	return func(c *gin.Context) {
+		if login := handlers[c.ClientIP()]; login != nil {
+			login(c)
+			return
+		}
+		critical(c)
+	}
 }
 
 // TokenReadRateLimit keeps read-only token polling from consuming the budget
