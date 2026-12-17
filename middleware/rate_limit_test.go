@@ -137,6 +137,7 @@ func TestTokenKeyRateLimitExemptsOnlyAuthenticatedPortalProof(t *testing.T) {
 
 func TestTokenReadPollingDoesNotBlockLoginOrRefresh(t *testing.T) {
 	gin.SetMode(gin.TestMode)
+	t.Setenv("LOGIN_RATE_LIMIT_OVERRIDES", "")
 	for _, backend := range []string{"redis", "memory"} {
 		t.Run(backend, func(t *testing.T) {
 			previousEnabled, previousLimit, previousDuration := common.CriticalRateLimitEnable, common.CriticalRateLimitNum, common.CriticalRateLimitDuration
@@ -156,7 +157,7 @@ func TestTokenReadPollingDoesNotBlockLoginOrRefresh(t *testing.T) {
 			ok := func(c *gin.Context) { c.Status(http.StatusNoContent) }
 			router.GET("/api/usage/token/", TokenReadRateLimit(), ok)
 			router.GET("/api/log/token", TokenReadRateLimit(), ok)
-			router.POST("/api/user/login", CriticalRateLimit(), ok)
+			router.POST("/api/user/login", PasswordLoginRateLimit(), ok)
 			router.POST("/api/user/auth/refresh", CriticalRateLimit(), ok)
 			request := func(method, path, peer string) int {
 				r := httptest.NewRequest(method, path, nil)
@@ -174,6 +175,77 @@ func TestTokenReadPollingDoesNotBlockLoginOrRefresh(t *testing.T) {
 			assert.Equal(t, http.StatusTooManyRequests, request(http.MethodPost, "/api/user/login", peer))
 			assert.Equal(t, http.StatusNoContent, request(http.MethodPost, "/api/user/login", "192.0.2.212:23456"))
 		})
+	}
+}
+
+func TestPasswordLoginLimitForSharedExit(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	previousEnabled, previousLimit, previousDuration := common.CriticalRateLimitEnable, common.CriticalRateLimitNum, common.CriticalRateLimitDuration
+	common.CriticalRateLimitEnable, common.CriticalRateLimitNum, common.CriticalRateLimitDuration = true, 20, 1200
+	t.Cleanup(func() {
+		common.CriticalRateLimitEnable, common.CriticalRateLimitNum, common.CriticalRateLimitDuration = previousEnabled, previousLimit, previousDuration
+	})
+	server, _ := useRateLimitMiniRedis(t)
+	const shared = "192.0.2.30"
+	const login = "/api/user/login"
+	const reset = "/api/user/reset"
+	t.Setenv("LOGIN_RATE_LIMIT_OVERRIDES", `{"192.0.2.30":30}`)
+	router := gin.New()
+	require.NoError(t, router.SetTrustedProxies([]string{"10.0.0.1"}))
+	ok := func(c *gin.Context) { c.Status(http.StatusNoContent) }
+	router.POST(login, PasswordLoginRateLimit(), ok)
+	router.POST(reset, CriticalRateLimit(), ok)
+	post := func(path, peer string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, path, nil)
+		req.RemoteAddr = peer + ":12345"
+		req.Header.Set("X-Forwarded-For", shared)
+		res := httptest.NewRecorder()
+		router.ServeHTTP(res, req)
+		return res
+	}
+
+	// A trusted hop and a direct client must use the same counter.
+	for range 20 {
+		require.Equal(t, http.StatusNoContent, post(login, "10.0.0.1").Code)
+		require.Equal(t, http.StatusNoContent, post(reset, shared).Code)
+	}
+	assert.Equal(t, http.StatusTooManyRequests, post(reset, shared).Code)
+	for range 10 {
+		require.Equal(t, http.StatusNoContent, post(login, shared).Code)
+	}
+	server.FastForward(15 * time.Second)
+	blocked := post(login, shared)
+	assert.Equal(t, http.StatusTooManyRequests, blocked.Code)
+	assert.Equal(t, "1185", blocked.Header().Get("Retry-After"))
+
+	// A neighboring untrusted peer cannot select the override via headers.
+	for range 20 {
+		require.Equal(t, http.StatusNoContent, post(login, "192.0.2.31").Code)
+	}
+	assert.Equal(t, http.StatusTooManyRequests, post(login, "192.0.2.31").Code)
+	assert.Equal(t, http.StatusTooManyRequests, post(reset, "192.0.2.31").Code)
+	server.FastForward(1185 * time.Second)
+	assert.Equal(t, http.StatusNoContent, post(login, shared).Code)
+}
+
+func TestInvalidPasswordLoginLimitKeepsCriticalBudget(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	useRateLimitMiniRedis(t)
+	previousEnabled, previousLimit := common.CriticalRateLimitEnable, common.CriticalRateLimitNum
+	common.CriticalRateLimitEnable, common.CriticalRateLimitNum = true, 1
+	t.Cleanup(func() {
+		common.CriticalRateLimitEnable, common.CriticalRateLimitNum = previousEnabled, previousLimit
+	})
+	for i, raw := range []string{`{`, `{"192.0.2.0/24":30}`, `{"192.0.2.3":0}`, `{"192.0.2.4":30,"invalid":50}`} {
+		t.Setenv("LOGIN_RATE_LIMIT_OVERRIDES", raw)
+		router := gin.New()
+		require.NoError(t, router.SetTrustedProxies(nil))
+		ok := func(c *gin.Context) { c.Status(http.StatusNoContent) }
+		router.GET("/critical", CriticalRateLimit(), ok)
+		router.GET("/login", PasswordLoginRateLimit(), ok)
+		peer := fmt.Sprintf("192.0.2.%d:12345", i+1)
+		require.Equal(t, http.StatusNoContent, performRateLimitRequest(router, "/critical", peer).Code)
+		assert.Equal(t, http.StatusTooManyRequests, performRateLimitRequest(router, "/login", peer).Code)
 	}
 }
 
